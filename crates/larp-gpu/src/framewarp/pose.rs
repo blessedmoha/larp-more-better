@@ -346,6 +346,58 @@ impl Motion {
         };
         out
     }
+
+    /// Pure rotation by a caller-supplied `[yaw, pitch]` (radians) applied to the
+    /// interpolated view at `t`; no translation, no parallax.
+    pub(super) fn turned(&self, t: f64, [yaw, pitch]: [f64; 2], inverted: bool) -> Prediction {
+        let mut out = Prediction::default();
+        if self.cut || yaw.hypot(pitch) < 0.02_f64.to_radians() {
+            return out;
+        }
+        let a = self.earlier;
+        let b = self.current;
+        let mut source = interpolate(a.view, b.view, t, inverted);
+        let [r, u, f, _] = source.to_world.map(xyz);
+        let mut basis = [r, u, f].map(|v| axis_rotation(v, [0.0, 0.0, 1.0], yaw));
+        let pitch_axis = basis[0];
+        basis = basis.map(|v| axis_rotation(v, pitch_axis, pitch));
+        source = recenter(source, [0.0; 3]);
+        let target = with_basis(source, basis, [0.0; 3]);
+        let previous = recenter(a.view, [0.0; 3]);
+        out.matrices = [
+            single(&target.clip_to_clip_of(&source)),
+            single(&source.clip_to_clip_of(&target)),
+            single(&target.clip_to_clip_of(&previous)),
+        ];
+        out.active = true;
+        out.parallax = false;
+        out.degrees = yaw.hypot(pitch).to_degrees();
+        out.yaw_deg = yaw.to_degrees();
+        out.pitch_deg = pitch.to_degrees();
+        out
+    }
+
+    /// The small rotation lead for this title frame, predicted at `t = 1`
+    /// and radially clamped to `limit` (radians). Returns the lead and whether
+    /// the mouse (rather than the stick) produced it.
+    pub(super) fn lead(
+        &self,
+        now: Input,
+        inverted: bool,
+        size: [u32; 2],
+        limit: f64,
+    ) -> ([f64; 2], bool) {
+        let p = self.predict(now, 1.0, inverted, size);
+        if !p.active || p.degrees == 0.0 {
+            return ([0.0; 2], p.used_mouse);
+        }
+        let mut lead = [p.yaw_deg.to_radians(), p.pitch_deg.to_radians()];
+        let angle = lead[0].hypot(lead[1]);
+        if angle > limit && angle > 0.0 {
+            lead = lead.map(|v| v * limit / angle);
+        }
+        (lead, p.used_mouse)
+    }
 }
 
 // The 0.75 m depth mask excludes nearer view-model pixels. At that
@@ -476,6 +528,24 @@ mod tests {
             aspect: 16.0 / 9.0,
         };
         with_basis(base, [right, up, forward], [0.0; 3])
+    }
+
+    #[test]
+    fn turned_is_inactive_without_a_turn_and_pure_rotation_with_one() {
+        let input = Input { time_us: 100_000, gameplay: true, ..Input::default() };
+        let a = Stamp { view: yaw_view(0.0), input };
+        let b = Stamp {
+            view: yaw_view(0.006),
+            input: Input { time_us: 133_000, ..input },
+        };
+        let mut omega = [0.0; 2];
+        let motion = Motion::new(a, b, &mut omega, false);
+        assert!(!motion.cut);
+        assert!(!motion.turned(0.5, [0.0, 0.0], false).active);
+        let p = motion.turned(0.5, [0.01, 0.0], false);
+        assert!(p.active);
+        assert!(!p.parallax);
+        assert!(p.matrices[0] != IDENTITY);
     }
 
     #[test]

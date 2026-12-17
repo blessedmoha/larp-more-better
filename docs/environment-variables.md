@@ -160,5 +160,7 @@ The bundled launchers clear unknown inherited `LARP_*` variables and keep allowl
 | `LARP_CARD_CLOCK` | `0`, `1` | `0` | Enables GPU queue busy-time sampling for performance reports and the overlay. |
 | `LARP_CORES` | `fast`, `free`, `title`, `spread`, `tiers` | `fast` | CPU placement policy. `tiers` opts into three-tier placement on hybrid CPUs. |
 | `LARP_FRAME_PACING` | `cap`, `smooth`, `static` | `cap` | `smooth` adapts the interval to recent frame times. `static` targets a fixed interval. `cap` uses the existing frame cap. |
+| `LARP_FRAME_WARP_WITH_FG` | `paired`, `legacy`, `off` | `paired` | Fork addition. How Frame Warp combines with native frame generation: `paired` latches one small rotation lead per title frame and blends it across the generated pictures; `legacy` predicts per presented picture as upstream does; `off` applies no rotation. See [frame-generation-rtx40-notes.md](frame-generation-rtx40-notes.md). |
+| `LARP_FRAME_WARP_FG_NGX` | `1` | unset | Fork addition. Lets the NGX Frame Warp backend run in `paired` mode; by default that mode uses the native pure-rotation pass. |
 | `LARP_XESS_FG` | `off`, `2`, `3`, `4` | `off` | Requests Intel XeSS Frame Generation when the required libraries and hardware are available. |
 | `LARP_VIGNETTE` / `LARP_DOF` | `0`, `1` | on | `0` disables the corresponding vignette or depth-of-field effect. |

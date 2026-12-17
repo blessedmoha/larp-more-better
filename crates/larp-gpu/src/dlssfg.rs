@@ -1549,6 +1549,7 @@ struct WarpBatch {
     copies: Arc<InputCopies>,
     depth_inverted: bool,
     generated: u32,
+    pairing: Option<[[f64; 2]; 2]>,
 }
 
 /// Everything the presenting side has, under one lock: the thread that
@@ -1620,6 +1621,7 @@ struct Presenting {
     warp: Option<framewarp::Context>,
     warp_batch: Option<WarpBatch>,
     warp_earlier: Option<framewarp::Stamp>,
+    warp_lead: [f64; 2],
     warp_omega: [f64; 2],
     was_bare: bool,
     /// The next evaluation starts anew: the frame before it was not given
@@ -1884,6 +1886,7 @@ impl Presenting {
             warp: None,
             warp_batch: None,
             warp_earlier: None,
+            warp_lead: [0.0; 2],
             warp_omega: [0.0; 2],
             was_bare: false,
             anew: true,
@@ -2198,8 +2201,9 @@ impl Presenting {
                         Shown::Kept => (None, 1.0),
                         Shown::Generated(i) => (Some(source), (i + 1) as f64 / (f64::from(batch.generated) + 1.0)),
                     };
+                    let turn = batch.pairing.map(|[from, to]| std::array::from_fn(|i| from[i] + (to[i] - from[i]) * fraction));
                     warp.record(host, list, fence, &pictures.kept, generated, &batch.copies.depth,
-                        &batch.motion, fraction, batch.depth_inverted, whole.then_some(&back))
+                        &batch.motion, fraction, batch.depth_inverted, whole.then_some(&back), turn)
                 });
                 if skip_paced_picture(shown, warp_batch.is_some(), warped.is_some()) {
                     DROPPED.fetch_add(1, Relaxed);
@@ -3125,6 +3129,7 @@ pub(crate) fn present(
         p.earlier = None;
         p.warp_earlier = None;
         p.warp_batch = None;
+        p.warp_lead = [0.0; 2];
         if let Some(warp) = &mut p.warp { warp.invalidate(); }
         if warp_wanted { framewarp::idle(); }
         false
@@ -3410,7 +3415,21 @@ pub(crate) fn present(
     p.warp = warp;
     p.was_bare = ran && bare_used;
     if ran && prepared && let Some(motion) = warp_camera {
-        p.warp_batch = Some(WarpBatch { motion, copies: inputs.copies.clone(), depth_inverted: inputs.depth_inverted, generated: each });
+        let pairing = (each != 0)
+            .then(|| framewarp::fg_lead(&motion, inputs.depth_inverted, size))
+            .flatten()
+            .map(|to| {
+                let from = if motion.cut { [0.0; 2] } else { p.warp_lead };
+                p.warp_lead = to;
+                [from, to]
+            });
+        static BATCHES: AtomicU64 = AtomicU64::new(0);
+        if each != 0 && BATCHES.fetch_add(1, Relaxed) % 120 == 0 {
+            tracing::info!(generated = each, paired = pairing.is_some(), "frame warp fg: batch");
+        }
+        p.warp_batch = Some(WarpBatch { motion, copies: inputs.copies.clone(), depth_inverted: inputs.depth_inverted, generated: each, pairing });
+    } else {
+        p.warp_lead = [0.0; 2];
     }
     if warp_wanted && p.warp_batch.is_none() { framewarp::idle(); }
     if run_outcome != RunOutcome::NotSubmitted {
@@ -3890,6 +3909,7 @@ pub(crate) fn before_resize(
         if overall == DrainOutcome::Drained {
             p.warp_batch = None;
             p.warp_earlier = None;
+            p.warp_lead = [0.0; 2];
             p.warp = None;
             if replacing_window {
                 *presenting = None;

@@ -100,16 +100,99 @@ pub(crate) fn sample() -> Option<Input> {
     Some((SOURCE.get()?)())
 }
 
-fn max_degrees(first_person: bool) -> f64 {
+fn limit_env() -> Option<f64> {
     static LIMIT: OnceLock<Option<f64>> = OnceLock::new();
-    LIMIT
-        .get_or_init(|| {
-            std::env::var("LARP_FRAME_WARP_MAX_DEG")
-                .ok()
-                .and_then(|v| v.parse::<f64>().ok())
-                .filter(|f| (0.1..=10.0).contains(f))
-        })
-        .unwrap_or(if first_person { 3.0 } else { 2.0 })
+    *LIMIT.get_or_init(|| {
+        std::env::var("LARP_FRAME_WARP_MAX_DEG")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|f| (0.1..=10.0).contains(f))
+    })
+}
+
+fn max_degrees(first_person: bool) -> f64 {
+    limit_env().unwrap_or(if first_person { 3.0 } else { 2.0 })
+}
+
+/// How the warp combines with frame generation (`LARP_FRAME_WARP_WITH_FG`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum FgMode {
+    Paired,
+    Legacy,
+    Off,
+}
+
+fn parse_fg_mode(value: Option<&str>) -> FgMode {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("legacy") => FgMode::Legacy,
+        Some("0" | "off" | "false" | "no") => FgMode::Off,
+        _ => FgMode::Paired,
+    }
+}
+
+fn fg_mode() -> FgMode {
+    static MODE: OnceLock<FgMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = parse_fg_mode(std::env::var("LARP_FRAME_WARP_WITH_FG").ok().as_deref());
+        tracing::info!(
+            mode = ?mode,
+            base_deg = fg_base_degrees(),
+            ngx_under_fg = fg_ngx(),
+            "frame warp: frame generation pairing (LARP_FRAME_WARP_WITH_FG)"
+        );
+        mode
+    })
+}
+
+fn fg_ngx() -> bool {
+    static NGX: OnceLock<bool> = OnceLock::new();
+    *NGX.get_or_init(|| std::env::var("LARP_FRAME_WARP_FG_NGX").is_ok_and(|v| v.trim() == "1"))
+}
+
+fn fg_base_degrees() -> f64 {
+    limit_env().unwrap_or(1.9)
+}
+
+/// Radian budget of the paired lead for one title frame.
+fn fg_limit(first_person: bool, interval_s: f64) -> f64 {
+    fg_base_degrees().to_radians()
+        * if first_person { 1.0 } else { 0.68 }
+        * (0.0167 / interval_s.max(1e-4)).clamp(0.45, 1.0)
+}
+
+/// The latched rotation lead (yaw, pitch in radians) for this title frame when
+/// it has generated pictures. `None` selects the legacy per-picture prediction.
+pub(crate) fn fg_lead(motion: &Motion, inverted: bool, size: [u32; 2]) -> Option<[f64; 2]> {
+    static LOGGED: AtomicU64 = AtomicU64::new(0);
+    let mode = fg_mode();
+    if mode == FgMode::Legacy {
+        return None;
+    }
+    if mode == FgMode::Off || motion.cut {
+        return Some([0.0; 2]);
+    }
+    let Some(now) = sample() else {
+        return Some([0.0; 2]);
+    };
+    let interval_s = motion
+        .current
+        .input
+        .time_us
+        .saturating_sub(motion.earlier.input.time_us) as f64
+        / 1e6;
+    let limit = fg_limit(motion.current.input.first_person, interval_s);
+    let (lead, used_mouse) = motion.lead(now, inverted, size, limit);
+    if LOGGED.fetch_add(1, Relaxed) % 120 == 0 {
+        tracing::info!(
+            interval_ms = interval_s * 1e3,
+            limit_deg = limit.to_degrees(),
+            yaw_deg = lead[0].to_degrees(),
+            pitch_deg = lead[1].to_degrees(),
+            source = if used_mouse { "mouse" } else { "stick" },
+            "frame warp fg: paired lead"
+        );
+    }
+    Some(lead)
 }
 
 static TELEMETRY: AtomicU64 = AtomicU64::new(0);
@@ -788,11 +871,16 @@ impl Context {
         fraction: f64,
         inverted: bool,
         back: Option<&ID3D12Resource>,
+        turn: Option<[f64; 2]>,
     ) -> Option<Output<'_>> {
         let current = self.frame?;
-        let prediction = sample().map_or_else(pose::Prediction::default, |now| {
-            motion.predict(now, fraction, inverted, self.size)
-        });
+        let prediction = match turn {
+            Some(turn) => motion.turned(fraction, turn, inverted),
+            None => sample().map_or_else(pose::Prediction::default, |now| {
+                motion.predict(now, fraction, inverted, self.size)
+            }),
+        };
+        let paired = turn.is_some();
         if !prediction.active && generated.is_none() {
             report(false, &prediction);
             return None;
@@ -804,7 +892,7 @@ impl Context {
         if prediction.active {
             flags |= ROTATE;
         }
-        if self.previous {
+        if self.previous && !paired {
             flags |= HISTORY;
         }
         let depth_fmt = crate::mvfg::read_format(self.depth_format);
@@ -838,6 +926,7 @@ impl Context {
         }
         let used_ngx = prediction.active
             && !prediction.parallax
+            && (!paired || fg_ngx())
             && self.ngx.as_mut().is_some_and(|ngx| {
                 ngx.evaluate(
                     list,
@@ -917,6 +1006,21 @@ impl Context {
                 list.ResourceBarrier(&[transition(ngx.output(), READ, UAV)]);
             }
         }
+        if paired {
+            static PICTURES: AtomicU64 = AtomicU64::new(0);
+            if PICTURES.fetch_add(1, Relaxed) % 600 == 0 {
+                tracing::info!(
+                    fraction,
+                    active = prediction.active,
+                    yaw_deg = prediction.yaw_deg,
+                    pitch_deg = prediction.pitch_deg,
+                    backend = if used_ngx { "ngx" } else { "native-rotation" },
+                    history = false,
+                    direct = direct.is_some(),
+                    "frame warp fg: paired picture"
+                );
+            }
+        }
         report(used_ngx, &prediction);
         Some(if direct.is_some() {
             Output::Back
@@ -936,6 +1040,26 @@ mod tests {
         assert_eq!(parse_mode(Some("off"), Some("ngx")), Mode::Off);
         assert_eq!(parse_mode(Some("on"), None), Mode::Native);
         assert_eq!(parse_mode(Some("native"), Some("ngx")), Mode::Ngx);
+    }
+
+    #[test]
+    fn fg_limit_follows_profile_and_frame_budget() {
+        let third = fg_limit(false, 1.0 / 30.0).to_degrees();
+        assert!((third - 0.646).abs() < 0.01, "{third}");
+        let first = fg_limit(true, 1.0 / 120.0).to_degrees();
+        assert!((first - fg_base_degrees()).abs() < 1e-9, "{first}");
+    }
+
+    #[test]
+    fn fg_mode_parses_switch_values() {
+        assert_eq!(parse_fg_mode(None), FgMode::Paired);
+        for v in ["1", "on", "true", "paired"] {
+            assert_eq!(parse_fg_mode(Some(v)), FgMode::Paired);
+        }
+        assert_eq!(parse_fg_mode(Some("Legacy")), FgMode::Legacy);
+        for v in ["0", "off", "false", "no"] {
+            assert_eq!(parse_fg_mode(Some(v)), FgMode::Off);
+        }
     }
 
     #[test]

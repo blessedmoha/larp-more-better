@@ -1,5 +1,7 @@
 # larp-more-better v0.6.3
 
+> **This is a fork** of [larp-more-better/larp-more-better](https://github.com/larp-more-better/larp-more-better) at v0.6.3, modified on 17 December 2026. It adds an experimental "paired lead" mode for Reflex 2 Frame Warp under native frame generation, a script for starting a locally built engine, and field notes on getting clean 4x frame generation on RTX 40. See [docs/frame-generation-rtx40-notes.md](docs/frame-generation-rtx40-notes.md). No binaries are published here; the downloads below are upstream's.
+
 General-purpose Windows x64 compatibility and translation runtime for Xbox Series (GDK) titles.
 
 [Download for Windows x64](https://git.gtahub.st/larp-more-better/larp-more-better/releases/download/v0.6.3/larp-more-better-v0.6.3-universal.zip) | [Release notes](https://git.gtahub.st/larp-more-better/larp-more-better/releases/tag/v0.6.3) | [GitHub mirror](https://github.com/larp-more-better/larp-more-better/releases/tag/v0.6.3) | [GPL-3.0 corresponding source](https://git.gtahub.st/larp-more-better/larp-more-better/archive/v0.6.3.zip)
